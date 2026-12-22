@@ -83,7 +83,6 @@ env:
   SMTP_USERNAME: "${{ secrets.SMTP_USERNAME }}"
   SMTP_PASSWORD: "${{ secrets.SMTP_PASSWORD }}"
   MAIL_TO: "${{ secrets.MAIL_TO }}"
-  MAIL_FROM: "${{ secrets.MAIL_FROM }}"
 
 # Builds that publish (upload-artifact: nightly and tags) neither restore nor save a cache: the
 # vcpkg binary, run-vcpkg, run-on-arch image and bridge caches are skipped there, and so is exporting
@@ -688,7 +687,7 @@ jobs:
           user = os.environ.get("SMTP_USERNAME", "").strip()
           password = os.environ.get("SMTP_PASSWORD", "")
           mail_to = [x.strip() for x in os.environ.get("MAIL_TO", "").split(",") if x.strip()]
-          mail_from = os.environ.get("MAIL_FROM", "").strip() or user
+          mail_from = user  # envelope sender must equal the SMTP login account (required by QQ/163)
           if not (host and user and password and mail_to):
               sys.exit("SMTP secrets missing: need SMTP_HOST, SMTP_USERNAME, SMTP_PASSWORD, MAIL_TO")
 
