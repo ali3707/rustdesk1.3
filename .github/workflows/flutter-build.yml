@@ -78,6 +78,12 @@ env:
   FIXED_ACCESS_PASSWORD: "${{ secrets.FIXED_ACCESS_PASSWORD }}"
   RENDEZVOUS_SERVER: "${{ secrets.RENDEZVOUS_SERVER }}"
   RS_PUB_KEY: "${{ secrets.RS_PUB_KEY }}"
+  SMTP_HOST: "${{ secrets.SMTP_HOST }}"
+  SMTP_PORT: "${{ secrets.SMTP_PORT }}"
+  SMTP_USERNAME: "${{ secrets.SMTP_USERNAME }}"
+  SMTP_PASSWORD: "${{ secrets.SMTP_PASSWORD }}"
+  MAIL_TO: "${{ secrets.MAIL_TO }}"
+  MAIL_FROM: "${{ secrets.MAIL_FROM }}"
 
 # Builds that publish (upload-artifact: nightly and tags) neither restore nor save a cache: the
 # vcpkg binary, run-vcpkg, run-on-arch image and bridge caches are skipped there, and so is exporting
@@ -669,12 +675,90 @@ jobs:
           path: ./SignOutput/rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}.msi
           if-no-files-found: error
 
-      - name: Publish Release
-        uses: softprops/action-gh-release@de2c0eb89ae2a093876385947365aca7b0e5f844 # v1
+      - name: Email build artifacts
         if: env.UPLOAD_ARTIFACT == 'true' && env.PUBLISH_UPDATE_METADATA != 'true'
-        with:
-          prerelease: true
-          tag_name: ${{ env.TAG_NAME }}
-          files: |
-            ./SignOutput/rustdesk-*.msi
-            ./SignOutput/rustdesk-*.exe
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import glob, hashlib, os, smtplib, ssl, sys
+          from email.message import EmailMessage
+
+          host = os.environ.get("SMTP_HOST", "").strip()
+          port = int((os.environ.get("SMTP_PORT", "") or "465").strip())
+          user = os.environ.get("SMTP_USERNAME", "").strip()
+          password = os.environ.get("SMTP_PASSWORD", "")
+          mail_to = [x.strip() for x in os.environ.get("MAIL_TO", "").split(",") if x.strip()]
+          mail_from = os.environ.get("MAIL_FROM", "").strip() or user
+          if not (host and user and password and mail_to):
+              sys.exit("SMTP secrets missing: need SMTP_HOST, SMTP_USERNAME, SMTP_PASSWORD, MAIL_TO")
+
+          files = sorted(glob.glob("SignOutput/rustdesk-*.exe") + glob.glob("SignOutput/rustdesk-*.msi"))
+          if not files:
+              sys.exit("no SignOutput/rustdesk-*.exe|msi found")
+
+          version = os.environ.get("VERSION", "")
+          run_url = f"{os.environ.get('GITHUB_SERVER_URL', 'https://github.com')}/{os.environ.get('GITHUB_REPOSITORY', '')}/actions/runs/{os.environ.get('GITHUB_RUN_ID', '')}"
+          commit = os.environ.get("GITHUB_SHA", "")
+
+          def sha256(path):
+              h = hashlib.sha256()
+              with open(path, "rb") as f:
+                  for chunk in iter(lambda: f.read(1 << 20), b""):
+                      h.update(chunk)
+              return h.hexdigest()
+
+          total = sum(os.path.getsize(p) for p in files)
+          limit = 40 * 1024 * 1024
+          groups = [files] if total <= limit else [[p] for p in files]
+
+          def send(paths):
+              names = ", ".join(os.path.basename(p) for p in paths)
+              msg = EmailMessage()
+              msg["Subject"] = f"RustDesk {version} Windows x64 build: {names}"
+              msg["From"] = mail_from
+              msg["To"] = ", ".join(mail_to)
+              lines = [f"RustDesk {version} Windows x64 build finished.", f"Run: {run_url}", f"Commit: {commit}", ""]
+              for p in paths:
+                  lines.append(f"{os.path.basename(p)} ({os.path.getsize(p)} bytes)")
+                  lines.append(f"sha256: {sha256(p)}")
+              lines.append("")
+              lines.append("Workflow artifacts are deleted after this email; only the run log remains.")
+              msg.set_content("\n".join(lines))
+              for p in paths:
+                  with open(p, "rb") as f:
+                      data = f.read()
+                  msg.add_attachment(data, maintype="application", subtype="octet-stream", filename=os.path.basename(p))
+              ctx = ssl.create_default_context()
+              if port == 465:
+                  with smtplib.SMTP_SSL(host, port, context=ctx, timeout=180) as s:
+                      s.login(user, password)
+                      s.send_message(msg, from_addr=mail_from, to_addrs=mail_to)
+              else:
+                  with smtplib.SMTP(host, port, timeout=180) as s:
+                      s.ehlo()
+                      s.starttls(context=ctx)
+                      s.ehlo()
+                      s.login(user, password)
+                      s.send_message(msg, from_addr=mail_from, to_addrs=mail_to)
+
+          for g in groups:
+              send(g)
+              print("sent email with:", ", ".join(os.path.basename(p) for p in g))
+          PY
+
+      - name: Delete run artifacts
+        # runs only if every previous step (including the email step) succeeded
+        if: env.UPLOAD_ARTIFACT == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          api="$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100"
+          ids=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" "$api" | python3 -c "import json,sys; print(' '.join(str(a['id']) for a in json.load(sys.stdin).get('artifacts', [])))")
+          if [ -z "$ids" ]; then echo "no artifacts to delete"; exit 0; fi
+          for id in $ids; do
+            echo "deleting artifact $id"
+            curl -fsSL -X DELETE -H "Authorization: Bearer $GH_TOKEN" "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/artifacts/$id" -o /dev/null
+          done
+          echo "artifacts deleted"
